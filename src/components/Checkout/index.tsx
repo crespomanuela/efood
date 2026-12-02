@@ -1,10 +1,25 @@
-import { useState, type ChangeEvent, type FormEvent } from 'react'
+import {
+  useState,
+  type ChangeEvent,
+  type FocusEvent,
+  type FormEvent
+} from 'react'
 import styled from 'styled-components'
 import { useDispatch, useSelector } from 'react-redux'
 import type { RootState } from '../../store'
 import { fechar, limpar } from '../../store/reducers/carrinho'
 import { cores } from '../../styles'
-import { formataPreco } from '../../utils'
+import {
+  formataPreco,
+  limitaNumeros,
+  mascaraCartao,
+  mascaraCep,
+  somenteNumeros,
+  validaEntrega,
+  validaPagamento,
+  type DadosCheckout,
+  type Erros
+} from '../../utils'
 
 const Form = styled.form`
   color: ${cores.begeEscuro};
@@ -69,6 +84,19 @@ const Form = styled.form`
     cursor: pointer;
   }
 
+  input.invalido {
+    outline: 2px solid #e66767;
+    background-color: #fff3f3;
+  }
+
+  .erro {
+    display: block;
+    color: #fff;
+    font-size: 12px;
+    margin-top: 4px;
+    min-height: 14px;
+  }
+
   button:disabled {
     opacity: 0.6;
     cursor: not-allowed;
@@ -88,7 +116,11 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
   const [etapa, setEtapa] = useState<Etapa>('entrega')
   const [enviando, setEnviando] = useState(false)
   const [pedidoId, setPedidoId] = useState('')
-  const [dados, setDados] = useState({
+  const [erros, setErros] = useState<Erros>({})
+  const [tocados, setTocados] = useState<
+    Partial<Record<keyof DadosCheckout, boolean>>
+  >({})
+  const [dados, setDados] = useState<DadosCheckout>({
     receiver: '',
     description: '',
     city: '',
@@ -104,17 +136,111 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
 
   const total = itens.reduce((acumulador, item) => acumulador + item.preco, 0)
 
+  const validarEtapa = (novosDados: DadosCheckout) =>
+    etapa === 'pagamento'
+      ? validaPagamento(novosDados)
+      : validaEntrega(novosDados)
+
+  const aplicaMascara = (campo: keyof DadosCheckout, valor: string) => {
+    switch (campo) {
+      case 'zipCode':
+        return mascaraCep(valor)
+      case 'cardNumber':
+        return mascaraCartao(valor)
+      case 'number':
+        return limitaNumeros(valor, 6)
+      case 'cardCode':
+        return limitaNumeros(valor, 3)
+      case 'expiresMonth':
+        return limitaNumeros(valor, 2)
+      case 'expiresYear':
+        return limitaNumeros(valor, 4)
+      default:
+        return valor
+    }
+  }
+
   const atualizar = (e: ChangeEvent<HTMLInputElement>) => {
-    setDados({ ...dados, [e.target.name]: e.target.value })
+    const campo = e.target.name as keyof DadosCheckout
+    const novosDados = {
+      ...dados,
+      [campo]: aplicaMascara(campo, e.target.value)
+    }
+    setDados(novosDados)
+    setErros(validarEtapa(novosDados))
+  }
+
+  const marcarTocado = (e: FocusEvent<HTMLInputElement>) => {
+    setTocados({ ...tocados, [e.target.name]: true })
+    setErros(validarEtapa(dados))
+  }
+
+  // Mostra o erro só depois que o usuário saiu do campo (ou tentou enviar)
+  const erroDe = (campo: keyof DadosCheckout) =>
+    tocados[campo] ? erros[campo] : undefined
+
+  const propsCampo = (campo: keyof DadosCheckout) => ({
+    id: campo,
+    name: campo,
+    value: dados[campo],
+    onChange: atualizar,
+    onBlur: marcarTocado,
+    className: erroDe(campo) ? 'invalido' : '',
+    'aria-invalid': !!erroDe(campo)
+  })
+
+  const mensagemErro = (campo: keyof DadosCheckout) => (
+    <small className="erro">{erroDe(campo) ?? ''}</small>
+  )
+
+  // Marca todos os campos como tocados e diz se há erros
+  const temErros = (errosEtapa: Erros, campos: (keyof DadosCheckout)[]) => {
+    setErros(errosEtapa)
+    setTocados((atual) => {
+      const novo = { ...atual }
+      campos.forEach((c) => (novo[c] = true))
+      return novo
+    })
+    return Object.keys(errosEtapa).length > 0
   }
 
   const irParaPagamento = (e: FormEvent) => {
     e.preventDefault()
+    const errosEntrega = validaEntrega(dados)
+    if (
+      temErros(errosEntrega, [
+        'receiver',
+        'description',
+        'city',
+        'zipCode',
+        'number'
+      ])
+    )
+      return
+    setErros({})
     setEtapa('pagamento')
   }
 
   const finalizar = async (e: FormEvent) => {
     e.preventDefault()
+
+    // Valida as duas etapas antes de enviar para a API
+    const errosPagamento = validaPagamento(dados)
+    if (
+      temErros(errosPagamento, [
+        'cardName',
+        'cardNumber',
+        'cardCode',
+        'expiresMonth',
+        'expiresYear'
+      ])
+    )
+      return
+    if (Object.keys(validaEntrega(dados)).length > 0) {
+      setEtapa('entrega')
+      return
+    }
+
     setEnviando(true)
 
     try {
@@ -126,19 +252,19 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
           body: JSON.stringify({
             products: itens.map((item) => ({ id: item.id, price: item.preco })),
             delivery: {
-              receiver: dados.receiver,
+              receiver: dados.receiver.trim(),
               address: {
-                description: dados.description,
-                city: dados.city,
-                zipCode: dados.zipCode,
+                description: dados.description.trim(),
+                city: dados.city.trim(),
+                zipCode: somenteNumeros(dados.zipCode),
                 number: Number(dados.number),
-                complement: dados.complement
+                complement: dados.complement.trim()
               }
             },
             payment: {
               card: {
-                name: dados.cardName,
-                number: dados.cardNumber,
+                name: dados.cardName.trim(),
+                number: somenteNumeros(dados.cardNumber),
                 code: Number(dados.cardCode),
                 expires: {
                   month: Number(dados.expiresMonth),
@@ -196,31 +322,48 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
 
   if (etapa === 'pagamento') {
     return (
-      <Form onSubmit={finalizar}>
+      <Form onSubmit={finalizar} noValidate>
         <h3>Pagamento - Valor a pagar {formataPreco(total)}</h3>
 
         <label htmlFor="cardName">Nome no cartão</label>
-        <input id="cardName" name="cardName" value={dados.cardName} onChange={atualizar} required />
+        <input {...propsCampo('cardName')} />
+        {mensagemErro('cardName')}
 
         <div className="linha">
           <div>
             <label htmlFor="cardNumber">Número do cartão</label>
-            <input id="cardNumber" name="cardNumber" value={dados.cardNumber} onChange={atualizar} required />
+            <input
+              {...propsCampo('cardNumber')}
+              inputMode="numeric"
+              placeholder="0000 0000 0000 0000"
+            />
+            {mensagemErro('cardNumber')}
           </div>
           <div className="menor">
             <label htmlFor="cardCode">CVV</label>
-            <input id="cardCode" name="cardCode" value={dados.cardCode} onChange={atualizar} required />
+            <input {...propsCampo('cardCode')} inputMode="numeric" />
+            {mensagemErro('cardCode')}
           </div>
         </div>
 
         <div className="linha">
           <div>
             <label htmlFor="expiresMonth">Mês de vencimento</label>
-            <input id="expiresMonth" name="expiresMonth" value={dados.expiresMonth} onChange={atualizar} required />
+            <input
+              {...propsCampo('expiresMonth')}
+              inputMode="numeric"
+              placeholder="MM"
+            />
+            {mensagemErro('expiresMonth')}
           </div>
           <div>
             <label htmlFor="expiresYear">Ano de vencimento</label>
-            <input id="expiresYear" name="expiresYear" value={dados.expiresYear} onChange={atualizar} required />
+            <input
+              {...propsCampo('expiresYear')}
+              inputMode="numeric"
+              placeholder="AAAA"
+            />
+            {mensagemErro('expiresYear')}
           </div>
         </div>
 
@@ -228,7 +371,13 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
           <button type="submit" disabled={enviando}>
             {enviando ? 'Finalizando...' : 'Finalizar pagamento'}
           </button>
-          <button type="button" onClick={() => setEtapa('entrega')}>
+          <button
+            type="button"
+            onClick={() => {
+              setErros({})
+              setEtapa('entrega')
+            }}
+          >
             Voltar para a edição de endereço
           </button>
         </div>
@@ -237,31 +386,40 @@ const Checkout = ({ aoVoltarAoCarrinho }: Props) => {
   }
 
   return (
-    <Form onSubmit={irParaPagamento}>
+    <Form onSubmit={irParaPagamento} noValidate>
       <h3>Entrega</h3>
 
       <label htmlFor="receiver">Quem irá receber</label>
-      <input id="receiver" name="receiver" value={dados.receiver} onChange={atualizar} required />
+      <input {...propsCampo('receiver')} />
+      {mensagemErro('receiver')}
 
       <label htmlFor="description">Endereço</label>
-      <input id="description" name="description" value={dados.description} onChange={atualizar} required />
+      <input {...propsCampo('description')} />
+      {mensagemErro('description')}
 
       <label htmlFor="city">Cidade</label>
-      <input id="city" name="city" value={dados.city} onChange={atualizar} required />
+      <input {...propsCampo('city')} />
+      {mensagemErro('city')}
 
       <div className="linha">
         <div>
           <label htmlFor="zipCode">CEP</label>
-          <input id="zipCode" name="zipCode" value={dados.zipCode} onChange={atualizar} required />
+          <input
+            {...propsCampo('zipCode')}
+            inputMode="numeric"
+            placeholder="00000-000"
+          />
+          {mensagemErro('zipCode')}
         </div>
         <div>
           <label htmlFor="number">Número</label>
-          <input id="number" name="number" value={dados.number} onChange={atualizar} required />
+          <input {...propsCampo('number')} inputMode="numeric" />
+          {mensagemErro('number')}
         </div>
       </div>
 
       <label htmlFor="complement">Complemento (opcional)</label>
-      <input id="complement" name="complement" value={dados.complement} onChange={atualizar} />
+      <input {...propsCampo('complement')} />
 
       <div className="botoes">
         <button type="submit">Continuar com o pagamento</button>
